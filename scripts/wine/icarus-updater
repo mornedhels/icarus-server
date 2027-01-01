@@ -1,0 +1,12 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+. "$(dirname "$0")/defaults"
+. "$(dirname "$0")/icarus-updater-shared"
+
+main() {
+  info "Running icarus-updater"
+  update "$@"
+  info "icarus-updater complete"
+}
+
+main "$@"

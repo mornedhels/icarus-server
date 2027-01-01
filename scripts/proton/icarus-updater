@@ -1,0 +1,55 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+. "$(dirname "$0")/defaults"
+. "$(dirname "$0")/icarus-updater-shared"
+
+main() {
+  info "Running icarus-updater"
+  update "$@"
+  info "icarus-updater complete"
+}
+
+downloadIcarus() {
+  local manifest_file="$install_path/steamapps/appmanifest_$steam_app_id.acf"
+  local attempts=0
+  local max_attempts=2
+
+  mkdir -p "$install_path/steamapps/compatdata/$steam_app_id"
+  export STEAM_COMPAT_CLIENT_INSTALL_PATH="/home/icarus/.steam/steam"
+  export STEAM_COMPAT_DATA_PATH="$install_path/steamapps/compatdata/$steam_app_id"
+
+  while [ $attempts -lt $max_attempts ]; do
+    info "Running SteamCMD download pass $((attempts + 1)) of $max_attempts..."
+    $steamcmd_path +@sSteamCmdForcePlatformType windows +force_install_dir "$install_path" +login anonymous +app_update $steam_app_id $STEAMCMD_ARGS +quit
+    local exit_code=$?
+
+    if [ -f "$manifest_file" ]; then
+      local state_flags
+      local update_result
+      state_flags=$(grep -i '"StateFlags"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
+      update_result=$(grep -i '"UpdateResult"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
+
+      debug "[downloadIcarus] StateFlags: ${state_flags:-none}, UpdateResult: ${update_result:-none}"
+
+      if [ "$update_result" = "6" ] || [ "$state_flags" = "6" ]; then
+        warn "Detected SteamCMD state 0x6 (Invalid/stuck update config) in manifest. Self-healing..."
+        mv "$manifest_file" "${manifest_file}.bak"
+        rm -rf "$install_path/steamapps/downloading"/*
+        rm -rf "$install_path/steamapps/temp"/*
+        attempts=$((attempts + 1))
+        continue
+      fi
+    fi
+
+    if [ $exit_code -eq 0 ]; then
+      return 0
+    else
+      warn "SteamCMD exited with code $exit_code. Retrying..."
+      attempts=$((attempts + 1))
+    fi
+  done
+
+  return 1
+}
+
+main "$@"
