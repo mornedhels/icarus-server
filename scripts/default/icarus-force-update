@@ -4,7 +4,7 @@
 
 main() {
   info "Force Icarus update"
-  rm $version_file_path
+  touch /var/run/icarus/force-update
   supervisorctl start icarus-updater
 }
 

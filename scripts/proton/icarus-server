@@ -10,33 +10,57 @@ cd "$install_path" || fatal "Could not cd $install_path"
 icarus_server="$install_path/$icarus_binary_path"
 
 main() {
-  wait_for_server_download
-  run_server
+  waitForServerDownload
+  runServer
 }
 
-wait_for_server_download() {
+waitForServerDownload() {
   while :; do
     if [ -f "$icarus_server" ]; then
       break
     else
-      debug "icarus Server is not yet downloaded - waiting"
+      info "icarus server is not yet downloaded - waiting"
+      if ! supervisorctl status icarus-updater | grep -q RUNNING; then
+        info "icarus-updater is not running - starting it"
+        supervisorctl start icarus-updater
+      fi
       sleep 7
     fi
   done
 }
 
-run_server() {
+runServer() {
   info "Running icarus-server"
-  debug "Server config -SteamServerName=$SERVER_NAME -PORT=$SERVER_PORT -QueryPort=$SERVER_QUERYPORT"
+  debug "Server config -SteamServerName=$SERVER_NAME -PORT $SERVER_PORT -QueryPort $SERVER_QUERYPORT"
 
-  export WINEDEBUG=$WINEDEBUG
-  export STEAM_COMPAT_CLIENT_INSTALL_PATH="$install_path/steamapps"
+  # Fix Steam API initialization (dedicated server binary ships against client AppID 1149460)
+  local binary_dir
+  binary_dir=$(dirname "$icarus_server")
+  echo "$icarus_app_id" > "$binary_dir/steam_appid.txt"
+  echo "$icarus_app_id" > "$install_path/steam_appid.txt"
+
+  # Ensure steamclient.so is in the binary directory (required for some Proton versions)
+  if [ -f "/home/icarus/.steam/sdk64/steamclient.so" ]; then
+    cp "/home/icarus/.steam/sdk64/steamclient.so" "$binary_dir/steamclient.so"
+  fi
+
+  export STEAM_COMPAT_CLIENT_INSTALL_PATH="/home/icarus/.steam/steam"
   export STEAM_COMPAT_DATA_PATH="$install_path/steamapps/compatdata/$steam_app_id"
-  export WINETRICKS="/usr/local/bin/winetricks"
-  export SteamGameId=$steam_app_id
+  export SteamAppId="$icarus_app_id"
+  export WINEPREFIX="${STEAM_COMPAT_DATA_PATH}/pfx"
+  export WINEDEBUG=$WINEDEBUG
+  export WINE_LARGE_ADDRESS_AWARE=1
+
+  # "runinprefix" expects an existing prefix; "getcompatpath" creates/upgrades it across Proton bumps
+  info "Preparing proton prefix"
+  proton getcompatpath "$install_path" >/dev/null || warn "Failed to prepare proton prefix"
+
+  # Link persistent save volume into the Proton prefix
+  mkdir -p "$WINEPREFIX/drive_c"
+  ln -sfn "$data_path" "$WINEPREFIX/drive_c/icarus"
 
   chmod +x "$icarus_server"
-  proton run "$icarus_server" -Log -UserDir='C:\icarus' -SteamServerName="$SERVER_NAME" -PORT="$SERVER_PORT" -QueryPort="$SERVER_QUERYPORT" &
+  proton runinprefix "$icarus_server" -Log -UserDir='C:\icarus' -SteamServerName="$SERVER_NAME" -PORT "$SERVER_PORT" -QueryPort "$SERVER_QUERYPORT" -MultiHome=0.0.0.0 &
   icarus_server_pid=$!
   echo $icarus_server_pid >"$icarus_server_pidfile"
 
@@ -50,8 +74,18 @@ run_server() {
 
 cleanup() {
   debug "cleanup wineserver"
-  WINEPREFIX="$install_path/steamapps/compatdata/$steam_app_id/pfx/" /usr/local/bin/files/bin/wineserver -k
-  clear_lock "$icarus_server_pidfile"
+  local wineserver_bin="/usr/local/bin/files/bin/wineserver"
+  if [ ! -f "$wineserver_bin" ]; then
+    wineserver_bin=$(find /usr/local/bin -name wineserver -type f -executable | head -n 1)
+  fi
+
+  if [ -n "$wineserver_bin" ]; then
+    WINEPREFIX="${STEAM_COMPAT_DATA_PATH}/pfx" "$wineserver_bin" -k
+  else
+    warn "Could not find wineserver binary for cleanup"
+  fi
+
+  clearLock "$icarus_server_pidfile"
 }
 
 shutdown() {

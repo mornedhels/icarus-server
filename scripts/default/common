@@ -2,9 +2,10 @@
 install_path=/opt/icarus/server
 version_file_path=/opt/icarus/current_version
 steamcmd_path=/usr/bin/steamcmd
-data_path=$install_path/steamapps/compatdata/$steam_app_id/pfx/drive_c/icarus
+data_path=/home/icarus/drive_c/icarus
 config_path=$data_path/Saved/Config/WindowsServer
 steam_app_id=2089300
+icarus_app_id=1149460
 icarus_binary_path=Icarus/Binaries/Win64/IcarusServer-Win64-Shipping.exe
 
 # trap SIGUSR1 as it is being used to check
@@ -20,7 +21,7 @@ icarus_updater_pidfile=/var/run/icarus/icarus-updater.pid
 supervisor_syslog_conf=/usr/local/etc/supervisor/conf.d/syslog.conf
 
 # WINE
-WINEPREFIX=$install_path/steamapps/compatdata/$steam_app_id/pfx/
+WINEPREFIX=/home/icarus/
 WINEARCH=win64
 WINEPATH=$install_path
 
@@ -72,7 +73,7 @@ printline() {
   fi
 }
 
-check_lock() {
+checkLock() {
   local pidfile
   local predecessor_pid
   local numre
@@ -85,30 +86,29 @@ check_lock() {
       fatal "Process with PID $predecessor_pid already running - exiting"
     else
       info "Removing stale PID file and starting run"
-      clear_lock_and_run "$pidfile"
+      clearLock "$pidfile"
     fi
   else
     warn "Predecessor PID is corrupt - clearing lock and running"
-    clear_lock_and_run "$pidfile"
+    clearLock "$pidfile"
   fi
 }
 
-clear_lock_and_run() {
+clearLock() {
   local pidfile
-  pidfile=$1
-  clear_lock "$pidfile"
-  main
-}
-
-clear_lock() {
-  local pidfile
+  local lock_pid=""
   pidfile=$1
   info "Releasing PID file $pidfile"
-  kill -SIGTERM $pidfile 2>/dev/null
-  rm -f "$1"
+  if [ -f "$pidfile" ]; then
+    lock_pid=$(<"$pidfile")
+    if [ -n "$lock_pid" ] && [[ "$lock_pid" =~ ^[0-9]+$ ]] && [ "$lock_pid" != "$$" ] && [ "$lock_pid" != "${BASHPID:-$$}" ]; then
+      kill -SIGTERM "$lock_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$pidfile"
 }
 
-check_running() {
+checkRunning() {
   local proc
   local status
   proc=$1

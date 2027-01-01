@@ -9,11 +9,16 @@ main() {
   prepareIcarusDataFolders
   updateOrCreateIcarusEngineConfig
   updateOrCreateIcarusServerSettings
-
-  # no proton bootstrap needed
-
   initCrontab
-  supervisorctl start icarus-updater
+  bootstrapHook
+
+  if [ "$UPDATE_SKIP" = true ]; then
+    info "UPDATE_SKIP: skipping update, starting server directly"
+    supervisorctl start icarus-server
+  else
+    supervisorctl start icarus-updater
+  fi
+
   info "Bootstrap complete"
 }
 

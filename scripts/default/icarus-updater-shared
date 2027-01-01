@@ -3,56 +3,99 @@
 . "$(dirname "$0")/defaults"
 
 pidfile=$icarus_updater_pidfile
+force_update_flag=/var/run/icarus/force-update
 latest_version=-1
 
 update() {
+  local force_update=0
   if [ -f "$pidfile" ]; then
     info "Found existing PID file - checking process"
-    check_lock $pidfile
+    checkLock "$pidfile"
   fi
   trap shutdown SIGINT SIGTERM
-  if ! check_for_updates; then
-    if ! check_running "icarus-server"; then
+  if [ "${1:-}" = "--force" ] || [ -f "$force_update_flag" ]; then
+    force_update=1
+    info "Force update requested - bypassing SteamCMD API version check"
+  fi
+  if [ "$force_update" -eq 0 ] && ! checkForUpdates; then
+    if ! checkRunning "icarus-server"; then
       info "ICARUS server is not running - starting"
       supervisorctl start icarus-server
     fi
     return
   fi
-  if ! check_server_empty; then
+  if ! checkServerEmpty; then
     warn "ICARUS server is not empty - update will not be performed"
     return
   fi
+  rm -f "$force_update_flag"
 
-  do_update &
+  doUpdate &
   icarus_updater_pid=$!
   echo $icarus_updater_pid >"$pidfile"
   wait $icarus_updater_pid
 }
 
-do_update() {
-  if check_running "icarus-server"; then
+doUpdate() {
+  updatePreHook
+  if checkRunning "icarus-server"; then
     supervisorctl stop icarus-server
   fi
-  verify_cpu_mhz
-  download_icarus
-  if ! download_icarus; then
+  verifyCpuMhz
+  if ! downloadIcarus; then
     warn "Download of ICARUS server failed - aborting update"
     supervisorctl start icarus-server
-    clear_lock "$pidfile"
+    clearLock "$pidfile"
     return
   fi
-  set_current_version
+  setCurrentVersion
   supervisorctl start icarus-server
+  updatePostHook
 
-  clear_lock "$pidfile"
+  clearLock "$pidfile"
 }
 
-download_icarus() {
-  $steamcmd_path +@sSteamCmdForcePlatformType windows +force_install_dir "$install_path" +login anonymous +app_update $steam_app_id $STEAMCMD_ARGS +quit
+downloadIcarus() {
+  local manifest_file="$install_path/steamapps/appmanifest_$steam_app_id.acf"
+  local attempts=0
+  local max_attempts=2
+
+  while [ $attempts -lt $max_attempts ]; do
+    info "Running SteamCMD download pass $((attempts + 1)) of $max_attempts..."
+    $steamcmd_path +@sSteamCmdForcePlatformType windows +force_install_dir "$install_path" +login anonymous +app_update $steam_app_id $STEAMCMD_ARGS +quit
+    local exit_code=$?
+
+    if [ -f "$manifest_file" ]; then
+      local state_flags
+      local update_result
+      state_flags=$(grep -i '"StateFlags"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
+      update_result=$(grep -i '"UpdateResult"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
+
+      debug "[downloadIcarus] StateFlags: ${state_flags:-none}, UpdateResult: ${update_result:-none}"
+
+      if [ "$update_result" = "6" ] || [ "$state_flags" = "6" ]; then
+        warn "Detected SteamCMD state 0x6 (Invalid/stuck update config) in manifest. Self-healing..."
+        mv "$manifest_file" "${manifest_file}.bak"
+        rm -rf "$install_path/steamapps/downloading"/*
+        rm -rf "$install_path/steamapps/temp"/*
+        attempts=$((attempts + 1))
+        continue
+      fi
+    fi
+
+    if [ $exit_code -eq 0 ]; then
+      return 0
+    else
+      warn "SteamCMD exited with code $exit_code. Retrying..."
+      attempts=$((attempts + 1))
+    fi
+  done
+
+  return 1
 }
 
 # This works around the `Unable to determine CPU Frequency. Try defining CPU_MHZ.` steamcmd issue.
-verify_cpu_mhz() {
+verifyCpuMhz() {
   local float_regex
   local cpu_mhz
   float_regex="^([0-9]+\\.?[0-9]*)\$"
@@ -66,60 +109,144 @@ verify_cpu_mhz() {
   fi
 }
 
-check_for_updates() {
-  local current_version
-  if [ -f "$version_file_path" ]; then
-    current_version=$(cat "$version_file_path")
-  else
-    current_version="0"
+readInstalledBuildId() {
+  local manifest_file="$install_path/steamapps/appmanifest_$steam_app_id.acf"
+  [ -r "$manifest_file" ] || return 1
+  awk -F '"' '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*\{[[:space:]]*$/ { depth++; next }
+    /^[[:space:]]*\}[[:space:]]*$/ { if (--depth < 0) exit 1; next }
+    depth == 1 && $0 ~ /^[[:space:]]*"buildid"[[:space:]]+"[1-9][0-9]*"[[:space:]]*$/ {
+      if (count++) exit 1
+      val = $4
+    }
+    END {
+      if (depth != 0 || count != 1) exit 1
+      print val
+    }
+  ' "$manifest_file"
+}
+
+checkForUpdates() {
+  local current_version=""
+  local api_response=""
+  if [ -r "$version_file_path" ]; then
+    current_version=$(tr -d '[:space:]' <"$version_file_path")
+  fi
+  if [[ ! "$current_version" =~ ^[1-9][0-9]*$ ]]; then
+    if current_version=$(readInstalledBuildId); then
+      info "Recovered installed buildid $current_version from Steam manifest"
+    else
+      current_version="0"
+    fi
   fi
 
-  latest_version=$(curl -sX GET "https://api.steamcmd.net/v1/info/$steam_app_id" | jq -r ".data.\"$steam_app_id\".depots.branches.$GAME_BRANCH.buildid")
+  if ! api_response=$(curl -fsS --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 25 -X GET "https://api.steamcmd.net/v1/info/$steam_app_id" 2>/dev/null); then
+    latest_version="-1"
+  else
+    latest_version=$(printf '%s' "$api_response" | jq -er --arg app "$steam_app_id" --arg branch "$GAME_BRANCH" '.data[$app].depots.branches[$branch].buildid // empty' 2>/dev/null || echo "-1")
+  fi
 
-  if [ "$latest_version" == "null" ] || [ "$latest_version" == "-1" ]; then
+  if [[ ! "$latest_version" =~ ^[1-9][0-9]*$ ]]; then
     if [ "$current_version" == "0" ]; then
       warn "Unable to determine latest version of icarus server! No version currently installed, update server anyways"
       return 0
     fi
-    warn "Unable to determine latest version of icarus server! No update will be performed"
+    warn "Unable to determine latest version of icarus server (got '${latest_version:-empty}')! No update will be performed"
     return 1
   fi
 
-  if [ "$current_version" != "$latest_version" ]; then
-    info "ICARUS server needs to be updated"
+  if [ "$latest_version" -gt "$current_version" ]; then
+    info "ICARUS server needs to be updated ($current_version -> $latest_version)"
     return 0
+  elif [ "$latest_version" -lt "$current_version" ]; then
+    info "ICARUS server ($current_version) is newer than SteamCMD API cache ($latest_version) - skipping"
+    return 1
   else
     info "ICARUS server is already the latest version"
     return 1
   fi
 }
 
-check_server_empty() {
+checkServerEmpty() {
   local connected_players
+  local server_status
 
-  if [ -z "$STEAM_API_KEY" ] || [ -z "$SERVER_IP" ]; then
-    warn "STEAM_API_KEY and SERVER_IP must be set to check if server is empty"
+  if [ -n "$STEAM_API_PUBLIC_IP" ] && [ -n "$STEAM_API_KEY" ]; then
+    warn "STEAM_API_KEY are deprecated and will be removed in a future release"
+  else
+    if [ "$UPDATE_CHECK_PLAYERS" == "false" ]; then
+      return 0
+    fi
+  fi
+
+  server_status=$(supervisorctl status "icarus-server" 2>&1)
+  if [[ "$server_status" == *STOPPED* || "$server_status" == *EXITED* || "$server_status" == *FATAL* ]]; then
+    debug "[checkServerEmpty] icarus-server is not running - treating as empty"
     return 0
   fi
 
-  connected_players=$(curl -sX GET "https://api.steampowered.com/IGameServersService/GetServerList/v1/?key=$STEAM_API_KEY&filter=addr\\$SERVER_IP:$SERVER_QUERYPORT" | jq -r ".response.servers[0].players")
-  if [ "$connected_players" != "null" ] && [ "$connected_players" -gt 0 ]; then
+  connected_players=$(python3 -c "
+try:
+    import a2s
+    print(len(a2s.players(('127.0.0.1',${SERVER_QUERYPORT:-27015}))))
+except Exception as e:
+    print('null')
+")
+
+  debug "[checkServerEmpty] connected_players: $connected_players"
+  if [[ ! "$connected_players" =~ ^[0-9]+$ ]]; then
+    warn "Unable to query connected players (got '${connected_players:-empty}') - skipping update"
+    return 1
+  fi
+  if [ "$connected_players" -gt 0 ]; then
     return 1
   fi
 
   return 0
 }
 
-set_current_version() {
-  if [ "$latest_version" == "null" ] || [ "$latest_version" == "-1" ]; then
-    warn "Unable to set current version - latest version is unknown"
-    warn "Next update check will restart the server until version can be determined"
+setCurrentVersion() {
+  local target_version=""
+  local tmp_version_file=""
+
+  if target_version=$(readInstalledBuildId); then
+    :
+  elif [[ "$latest_version" =~ ^[1-9][0-9]*$ ]]; then
+    target_version="$latest_version"
+  else
+    warn "Unable to set current version - neither Steam manifest nor latest version is valid"
     return 1
   fi
-  echo "$latest_version" >"$version_file_path"
+
+  if ! tmp_version_file=$(mktemp "${version_file_path}.XXXXXX"); then
+    warn "Unable to prepare temporary version file for $version_file_path"
+    return 1
+  fi
+  if ! printf '%s\n' "$target_version" >"$tmp_version_file" ||
+    ! chmod 0644 "$tmp_version_file" ||
+    ! mv -fT -- "$tmp_version_file" "$version_file_path"; then
+    warn "Unable to write current version file: $version_file_path"
+    rm -f -- "$tmp_version_file"
+    return 1
+  fi
+}
+
+updatePreHook() {
+  if [ -n "$UPDATE_PRE_HOOK" ]; then
+    info "Running update pre hook: $UPDATE_PRE_HOOK"
+    eval "$UPDATE_PRE_HOOK"
+  fi
+}
+
+updatePostHook() {
+  if [ -n "$UPDATE_POST_HOOK" ]; then
+    info "Running update post hook: $UPDATE_POST_HOOK"
+    eval "$UPDATE_POST_HOOK"
+  fi
 }
 
 shutdown() {
   debug "Received signal to shut down icarus-updater"
-  clear_lock "$pidfile"
+  clearLock "$pidfile"
 }

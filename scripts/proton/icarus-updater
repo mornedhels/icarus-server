@@ -5,46 +5,51 @@
 
 main() {
   info "Running icarus-updater"
-  update
+  update "$@"
   info "icarus-updater complete"
 }
 
-download_icarus() {
+downloadIcarus() {
+  local manifest_file="$install_path/steamapps/appmanifest_$steam_app_id.acf"
+  local attempts=0
+  local max_attempts=2
+
   mkdir -p "$install_path/steamapps/compatdata/$steam_app_id"
-  export WINETRICKS="/usr/local/bin/winetricks"
   export STEAM_COMPAT_CLIENT_INSTALL_PATH="/home/icarus/.steam/steam"
   export STEAM_COMPAT_DATA_PATH="$install_path/steamapps/compatdata/$steam_app_id"
-  export STEAM_DIR="/home/icarus/.steam/steam/"
 
-  $steamcmd_path +@sSteamCmdForcePlatformType windows +force_install_dir "$install_path" +login anonymous +app_update $steam_app_id $STEAMCMD_ARGS +quit
-}
+  while [ $attempts -lt $max_attempts ]; do
+    info "Running SteamCMD download pass $((attempts + 1)) of $max_attempts..."
+    $steamcmd_path +@sSteamCmdForcePlatformType windows +force_install_dir "$install_path" +login anonymous +app_update $steam_app_id $STEAMCMD_ARGS +quit
+    local exit_code=$?
 
-check_for_updates() {
-  local current_version
-  if [ -f "$version_file_path" ]; then
-    current_version=$(cat "$version_file_path")
-  else
-    current_version="0"
-  fi
+    if [ -f "$manifest_file" ]; then
+      local state_flags
+      local update_result
+      state_flags=$(grep -i '"StateFlags"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
+      update_result=$(grep -i '"UpdateResult"' "$manifest_file" | awk '{print $2}' | tr -d '"' 2>/dev/null)
 
-  latest_version=$(curl -sX GET "https://api.steamcmd.net/v1/info/$steam_app_id" | jq -r ".data.\"$steam_app_id\".depots.branches.$GAME_BRANCH.buildid")
+      debug "[downloadIcarus] StateFlags: ${state_flags:-none}, UpdateResult: ${update_result:-none}"
 
-  if [ "$latest_version" == "null" ] || [ "$latest_version" == "-1" ]; then
-    if [ "$current_version" == "0" ]; then
-      warn "Unable to determine latest version of icarus server! No version currently installed, update server anyways"
-      return 0
+      if [ "$update_result" = "6" ] || [ "$state_flags" = "6" ]; then
+        warn "Detected SteamCMD state 0x6 (Invalid/stuck update config) in manifest. Self-healing..."
+        mv "$manifest_file" "${manifest_file}.bak"
+        rm -rf "$install_path/steamapps/downloading"/*
+        rm -rf "$install_path/steamapps/temp"/*
+        attempts=$((attempts + 1))
+        continue
+      fi
     fi
-    warn "Unable to determine latest version of icarus server! No update will be performed"
-    return 1
-  fi
 
-  if [ "$current_version" != "$latest_version" ]; then
-    info "ICARUS server needs to be updated"
-    return 0
-  else
-    info "ICARUS server is already the latest version"
-    return 1
-  fi
+    if [ $exit_code -eq 0 ]; then
+      return 0
+    else
+      warn "SteamCMD exited with code $exit_code. Retrying..."
+      attempts=$((attempts + 1))
+    fi
+  done
+
+  return 1
 }
 
-main
+main "$@"

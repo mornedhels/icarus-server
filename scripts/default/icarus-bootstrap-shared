@@ -25,9 +25,16 @@ bootstrapWine() {
   debug "wineboot"
   wineboot --init >/dev/null 2>&1
 
-  info "wine version: $(wine64 --version)"
+  info "wine version: $(wine --version)"
 
   info "wine bootstrap finished"
+}
+
+bootstrapHook() {
+  if [ -n "$BOOTSTRAP_HOOK" ]; then
+    info "Running bootstrap hook: $BOOTSTRAP_HOOK"
+    eval "$BOOTSTRAP_HOOK"
+  fi
 }
 
 initCrontab() {
@@ -121,4 +128,3 @@ EOF
 
   sed -i "/LoadProspect=/c\LoadProspect=" ${config_path}/ServerSettings.ini
 }
-
