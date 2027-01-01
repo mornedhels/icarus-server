@@ -82,27 +82,26 @@ checkLock() {
       fatal "Process with PID $predecessor_pid already running - exiting"
     else
       info "Removing stale PID file and starting run"
-      clearLockAndRun "$pidfile"
+      clearLock "$pidfile"
     fi
   else
     warn "Predecessor PID is corrupt - clearing lock and running"
-    clearLockAndRun "$pidfile"
+    clearLock "$pidfile"
   fi
-}
-
-clearLockAndRun() {
-  local pidfile
-  pidfile=$1
-  clearLock "$pidfile"
-  main
 }
 
 clearLock() {
   local pidfile
+  local lock_pid=""
   pidfile=$1
   info "Releasing PID file $pidfile"
-  kill -SIGTERM $pidfile 2>/dev/null
-  rm -f "$1"
+  if [ -f "$pidfile" ]; then
+    lock_pid=$(<"$pidfile")
+    if [ -n "$lock_pid" ] && [[ "$lock_pid" =~ ^[0-9]+$ ]] && [ "$lock_pid" != "$$" ] && [ "$lock_pid" != "${BASHPID:-$$}" ]; then
+      kill -SIGTERM "$lock_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$pidfile"
 }
 
 checkRunning() {
