@@ -72,10 +72,10 @@ COPY --from=builder /etc/machine-id /etc/machine-id
 # (user32 resolves 0x8001 to L"#32769" before NtUserCreateWindowEx), causing explorer.exe /desktop
 # to call user_driver->pHasWindowManager("steamcompmgr") -> lazy_load_driver() -> recursive
 # explorer.exe /desktop deadlock on headless UE4 servers.
-# Tracked upstream: https://github.com/ValveSoftware/wine/issues/395
+# Source: https://github.com/ValveSoftware/wine/blob/proton_11.0/dlls/win32u/window.c#L5830
 # Flipping je -> jmp (74 -> eb) skips the SteamOS steamcompmgr workaround loop unconditionally
 # on both x86_64 and i386 (version-independent, no rel32 symbol offset required).
-# Remove once upstream ValveSoftware/wine#395 replaces the check with is_desktop_class(class_name).
+# Remove once upstream ValveSoftware/wine replaces the check with is_desktop_class(class_name).
 RUN python3 -c '\
 p64 = "/usr/local/bin/files/lib/wine/x86_64-unix/win32u.so"; \
 d64 = open(p64, "rb").read(); \
